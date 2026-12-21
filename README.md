@@ -6,6 +6,7 @@ Guild Wars 2 in-game wiki viewer for Nexus.
 
 - live wiki search inside the game
 - rich article rendering with sections, tables, infoboxes, links, and images
+- article text wraps to the pane, with evenly sized, resizable tables that fit available width
 - right-side contents navigation
 - disk-first cache for search results, page HTML, and downloaded wiki images
 - recent pages and favorites
