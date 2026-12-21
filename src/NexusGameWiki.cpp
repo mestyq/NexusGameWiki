@@ -43,6 +43,8 @@ constexpr const char* kIconTextureId = "NexusGameWiki.Icon.v2";
 constexpr int kDefaultSignature = -26032501;
 constexpr int kSearchDebounceMs = 180;
 constexpr int kMaxSearchResults = 12;
+// The wiki gateway rejects the addon's usual User-Agent.
+constexpr const wchar_t* kWikiHttpUserAgent = L"Microsoft WinHTTP/5.1";
 constexpr long long kSearchCacheTtlSeconds = 6ll * 60ll * 60ll;
 constexpr long long kPageCacheTtlSeconds = 24ll * 60ll * 60ll;
 constexpr long long kImageCacheTtlSeconds = 30ll * 24ll * 60ll * 60ll;
@@ -2719,11 +2721,12 @@ bool DeleteFilesInDirectory(const std::string& directory)
     return success;
 }
 
-bool HttpGetJson(const std::wstring& path, std::string& body, std::string& error)
+bool HttpGetJson(const std::wstring& path, std::string& body, std::string& error,
+    const wchar_t* userAgent = kWikiHttpUserAgent)
 {
     body.clear();
 
-    HINTERNET session = WinHttpOpen(L"NexusGameWiki/0.1",
+    HINTERNET session = WinHttpOpen(userAgent,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -2880,7 +2883,7 @@ bool HttpGetBytesFromUrl(const std::string& url, std::string& body, std::string&
         path.append(components.lpszExtraInfo, components.dwExtraInfoLength);
     }
 
-    HINTERNET session = WinHttpOpen(L"NexusGameWiki/0.1",
+    HINTERNET session = WinHttpOpen(kWikiHttpUserAgent,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -4677,7 +4680,14 @@ bool TryGetRarityColor(std::string_view piece, ImVec4& color)
     return false;
 }
 
-void RenderWrappedTextPiece(const std::string& piece, bool* firstPiece, bool allowRarityColor)
+float GetInlineWrapWidth()
+{
+    const float contentRight = ImGui::GetWindowContentRegionMax().x + ImGui::GetScrollX();
+    return std::max(1.0f, contentRight - ImGui::GetCursorPosX());
+}
+
+void RenderWrappedTextPiece(const std::string& piece, bool* firstPiece, bool allowRarityColor,
+    float wrapWidth, float* lineWidth)
 {
     if (piece.empty())
     {
@@ -4685,17 +4695,17 @@ void RenderWrappedTextPiece(const std::string& piece, bool* firstPiece, bool all
     }
 
     const ImVec2 pieceSize = ImGui::CalcTextSize(piece.c_str());
-    const float availableX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (!*firstPiece)
     {
-        const float nextWidth = ImGui::GetCursorScreenPos().x + pieceSize.x;
-        if (nextWidth > availableX)
+        if (*lineWidth + 3.0f + pieceSize.x > wrapWidth)
         {
-            ImGui::NewLine();
+            *lineWidth = 0.0f;
+            *firstPiece = true;
         }
         else
         {
             ImGui::SameLine(0.0f, 3.0f);
+            *lineWidth += 3.0f;
         }
     }
 
@@ -4709,10 +4719,12 @@ void RenderWrappedTextPiece(const std::string& piece, bool* firstPiece, bool all
         ImGui::TextUnformatted(piece.c_str());
     }
 
+    *lineWidth += pieceSize.x;
     *firstPiece = false;
 }
 
-void RenderWrappedLinkPiece(const std::string& piece, const std::string& href, bool* firstPiece, int uniqueId)
+void RenderWrappedLinkPiece(const std::string& piece, const std::string& href, bool* firstPiece, int uniqueId,
+    float wrapWidth, float* lineWidth)
 {
     if (piece.empty())
     {
@@ -4720,17 +4732,17 @@ void RenderWrappedLinkPiece(const std::string& piece, const std::string& href, b
     }
 
     const ImVec2 pieceSize = ImGui::CalcTextSize(piece.c_str());
-    const float availableX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (!*firstPiece)
     {
-        const float nextWidth = ImGui::GetCursorScreenPos().x + pieceSize.x;
-        if (nextWidth > availableX)
+        if (*lineWidth + 3.0f + pieceSize.x > wrapWidth)
         {
-            ImGui::NewLine();
+            *lineWidth = 0.0f;
+            *firstPiece = true;
         }
         else
         {
             ImGui::SameLine(0.0f, 3.0f);
+            *lineWidth += 3.0f;
         }
     }
 
@@ -4741,6 +4753,7 @@ void RenderWrappedLinkPiece(const std::string& piece, const std::string& href, b
     }
     ImGui::PopID();
 
+    *lineWidth += pieceSize.x;
     *firstPiece = false;
 }
 
@@ -4750,12 +4763,28 @@ std::vector<std::string> SplitTextPieces(const std::string& text)
     std::string current;
     for (char ch : text)
     {
-        current.push_back(ch);
-        if (ch == ' ' || ch == '\n')
+        if (ch == '\n')
         {
-            pieces.push_back(current);
-            current.clear();
+            if (!current.empty())
+            {
+                pieces.push_back(current);
+                current.clear();
+            }
+            pieces.emplace_back("\n");
+            continue;
         }
+
+        if (std::isspace(static_cast<unsigned char>(ch)) != 0)
+        {
+            if (!current.empty())
+            {
+                pieces.push_back(current);
+                current.clear();
+            }
+            continue;
+        }
+
+        current.push_back(ch);
     }
 
     if (!current.empty())
@@ -4766,35 +4795,60 @@ std::vector<std::string> SplitTextPieces(const std::string& text)
     return pieces;
 }
 
-void RenderInlineFlow(const std::vector<HtmlInline>& inlines, bool allowRarityColor = false)
+void RenderInlineFlow(const std::vector<HtmlInline>& inlines, bool allowRarityColor = false, float wrapWidth = 0.0f)
 {
     bool firstPiece = true;
     int uniqueId = 0;
+    float lineWidth = 0.0f;
+    if (wrapWidth <= 0.0f)
+    {
+        wrapWidth = GetInlineWrapWidth();
+    }
+
+    const ImVec2 itemSpacing = ImGui::GetStyle().ItemSpacing;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpacing.x, 0.0f));
 
     for (const auto& inlineNode : inlines)
     {
         if (inlineNode.Type == HtmlInlineType::Image)
         {
+            Texture* texture = GetRemoteTexture(inlineNode.ImageSource);
+            const bool hasTexture = texture != nullptr && texture->Resource != nullptr;
+            const std::string fallback = inlineNode.ImageAlt.empty()
+                ? "[" + FileNameFromPath(inlineNode.ImageSource) + "]"
+                : "[" + inlineNode.ImageAlt + "]";
+            const float sourceWidth = static_cast<float>(std::max(12, inlineNode.ImageWidth));
+            const float sourceHeight = static_cast<float>(std::max(12, inlineNode.ImageHeight));
+            const float drawWidth = std::min(sourceWidth, wrapWidth);
+            const float drawHeight = sourceHeight * (drawWidth / sourceWidth);
+            const float inlineWidth = hasTexture
+                ? drawWidth
+                : ImGui::CalcTextSize(fallback.c_str()).x;
+
             if (!firstPiece)
             {
-                ImGui::SameLine(0.0f, 4.0f);
+                if (lineWidth + 4.0f + inlineWidth > wrapWidth)
+                {
+                    lineWidth = 0.0f;
+                    firstPiece = true;
+                }
+                else
+                {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    lineWidth += 4.0f;
+                }
             }
 
-            Texture* texture = GetRemoteTexture(inlineNode.ImageSource);
-            if (texture != nullptr && texture->Resource != nullptr)
+            if (hasTexture)
             {
-                const float width = static_cast<float>(std::max(12, inlineNode.ImageWidth));
-                const float height = static_cast<float>(std::max(12, inlineNode.ImageHeight));
-                ImGui::Image(texture->Resource, ImVec2(width, height));
+                ImGui::Image(texture->Resource, ImVec2(drawWidth, drawHeight));
             }
             else
             {
-                const std::string fallback = inlineNode.ImageAlt.empty()
-                    ? "[" + FileNameFromPath(inlineNode.ImageSource) + "]"
-                    : "[" + inlineNode.ImageAlt + "]";
                 ImGui::TextDisabled("%s", fallback.c_str());
             }
 
+            lineWidth += inlineWidth;
             firstPiece = false;
             continue;
         }
@@ -4807,7 +4861,25 @@ void RenderInlineFlow(const std::vector<HtmlInline>& inlines, bool allowRarityCo
 
         if (inlineNode.Type == HtmlInlineType::Link && !inlineNode.Href.empty())
         {
-            RenderWrappedLinkPiece(text, inlineNode.Href, &firstPiece, uniqueId++);
+            for (const auto& piece : SplitTextPieces(text))
+            {
+                if (piece == "\n")
+                {
+                    if (firstPiece)
+                    {
+                        ImGui::NewLine();
+                    }
+                    firstPiece = true;
+                    lineWidth = 0.0f;
+                    continue;
+                }
+
+                const std::string linkLabel = TrimCopy(piece);
+                if (!linkLabel.empty())
+                {
+                    RenderWrappedLinkPiece(linkLabel, inlineNode.Href, &firstPiece, uniqueId++, wrapWidth, &lineWidth);
+                }
+            }
         }
         else
         {
@@ -4816,18 +4888,25 @@ void RenderInlineFlow(const std::vector<HtmlInline>& inlines, bool allowRarityCo
             {
                 if (piece == "\n")
                 {
-                    ImGui::NewLine();
+                    if (firstPiece)
+                    {
+                        ImGui::NewLine();
+                    }
                     firstPiece = true;
+                    lineWidth = 0.0f;
                     continue;
                 }
 
-                RenderWrappedTextPiece(piece, &firstPiece, allowRarityColor);
+                RenderWrappedTextPiece(piece, &firstPiece, allowRarityColor, wrapWidth, &lineWidth);
             }
         }
     }
+
+    ImGui::PopStyleVar();
 }
 
-void RenderInlineSummary(const std::vector<HtmlInline>& inlines, bool wrapText, bool allowRarityColor = false)
+void RenderInlineSummary(const std::vector<HtmlInline>& inlines, bool wrapText, bool allowRarityColor = false,
+    float wrapWidth = 0.0f)
 {
     const std::string text = PlainTextFromInlines(inlines);
     if (text.empty() && std::none_of(inlines.begin(), inlines.end(), [](const HtmlInline& item) { return item.Type == HtmlInlineType::Image; }))
@@ -4838,7 +4917,7 @@ void RenderInlineSummary(const std::vector<HtmlInline>& inlines, bool wrapText, 
 
     if (wrapText)
     {
-        RenderInlineFlow(inlines, allowRarityColor);
+        RenderInlineFlow(inlines, allowRarityColor, wrapWidth);
     }
     else
     {
@@ -5080,7 +5159,7 @@ void RenderCenteredCaption(const std::vector<HtmlInline>& caption)
     ImGui::TextDisabled("%s", text.c_str());
 }
 
-void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
+void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex, float wrapWidth)
 {
     size_t columnCount = 0;
     for (const auto& row : block.TableRows)
@@ -5102,11 +5181,15 @@ void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
     ImGuiTableFlags flags = ImGuiTableFlags_Borders
         | ImGuiTableFlags_RowBg
         | ImGuiTableFlags_Resizable
-        | ImGuiTableFlags_SizingFixedFit
-        | ImGuiTableFlags_NoHostExtendX;
+        | ImGuiTableFlags_SizingStretchSame;
 
-    const std::string tableId = "##WikiHtmlTable" + std::to_string(blockIndex);
-    if (!ImGui::BeginTable(tableId.c_str(), static_cast<int>(columnCount), flags))
+    if (wrapWidth <= 0.0f)
+    {
+        wrapWidth = GetInlineWrapWidth();
+    }
+
+    const std::string tableId = "##WikiHtmlTableResponsiveV2" + std::to_string(blockIndex);
+    if (!ImGui::BeginTable(tableId.c_str(), static_cast<int>(columnCount), flags, ImVec2(wrapWidth, 0.0f)))
     {
         return;
     }
@@ -5119,7 +5202,7 @@ void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
             const std::string title = column < headerRow.size()
                 ? PlainTextFromInlines(headerRow[column].Inlines)
                 : ("Column " + std::to_string(column + 1));
-            ImGui::TableSetupColumn(title.empty() ? " " : title.c_str(), ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn(title.empty() ? " " : title.c_str());
         }
         ImGui::TableHeadersRow();
     }
@@ -5127,7 +5210,7 @@ void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
     {
         for (size_t column = 0; column < columnCount; ++column)
         {
-            ImGui::TableSetupColumn(("##WikiColumn" + std::to_string(column)).c_str(), ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn(("##WikiColumn" + std::to_string(column)).c_str());
         }
     }
 
@@ -5155,7 +5238,8 @@ void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
             ImGui::TableSetColumnIndex(static_cast<int>(column));
             if (column < row.size())
             {
-                RenderInlineSummary(row[column].Inlines, true, allowRarityColorByColumn[column]);
+                RenderInlineSummary(row[column].Inlines, true, allowRarityColorByColumn[column],
+                    ImGui::GetContentRegionAvail().x);
             }
             else
             {
@@ -5167,60 +5251,58 @@ void RenderHtmlTableBlock(const HtmlBlock& block, int blockIndex)
     ImGui::EndTable();
 }
 
-void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter);
-void RenderFlatBlocks(const std::vector<HtmlBlock>& blocks, int& blockIndexCounter);
+void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter, float wrapWidth = 0.0f);
+void RenderFlatBlocks(const std::vector<HtmlBlock>& blocks, int& blockIndexCounter, float wrapWidth = 0.0f);
 
-void RenderQuoteBlock(const HtmlBlock& block, int uniqueId)
+void RenderQuoteBlock(const HtmlBlock& block, int uniqueId, float wrapWidth)
 {
-    ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX;
-    const std::string tableId = "##WikiQuoteBlock" + std::to_string(uniqueId);
-    if (!ImGui::BeginTable(tableId.c_str(), 2, flags))
+    if (wrapWidth <= 0.0f)
     {
-        return;
+        wrapWidth = GetInlineWrapWidth();
     }
 
-    ImGui::TableSetupColumn("##QuoteMark", ImGuiTableColumnFlags_WidthFixed, 26.0f);
-    ImGui::TableSetupColumn("##QuoteBody", ImGuiTableColumnFlags_WidthStretch);
-    ImGui::TableNextRow();
+    constexpr float quoteIndent = 26.0f;
+    const float contentWidth = std::max(1.0f, wrapWidth - quoteIndent);
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const ImVec2 quotePos = ImGui::GetCursorScreenPos();
+    drawList->AddText(
+        ImGui::GetFont(),
+        ImGui::GetFontSize() * 2.35f,
+        quotePos,
+        ImGui::ColorConvertFloat4ToU32(ImVec4(0.72f, 0.72f, 0.74f, 0.95f)),
+        "“");
 
-    ImGui::TableSetColumnIndex(0);
-    {
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImVec2 quotePos = ImGui::GetCursorScreenPos();
-        drawList->AddText(
-            ImGui::GetFont(),
-            ImGui::GetFontSize() * 2.35f,
-            quotePos,
-            ImGui::ColorConvertFloat4ToU32(ImVec4(0.72f, 0.72f, 0.74f, 0.95f)),
-            "“");
-        ImGui::Dummy(ImVec2(22.0f, ImGui::GetFontSize() * 1.85f));
-    }
-
-    ImGui::TableSetColumnIndex(1);
+    ImGui::PushID(uniqueId);
+    ImGui::Indent(quoteIndent);
     if (!block.Inlines.empty())
     {
-        RenderInlineSummary(block.Inlines, true);
+        RenderInlineSummary(block.Inlines, true, false, contentWidth);
     }
     else
     {
         int nestedCounter = 0;
-        RenderFlatBlocks(block.ChildBlocks, nestedCounter);
+        RenderFlatBlocks(block.ChildBlocks, nestedCounter, contentWidth);
     }
 
     if (!block.ExtraInlines.empty())
     {
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f, 0.78f, 0.81f, 0.95f));
-        RenderInlineSummary(block.ExtraInlines, true);
+        RenderInlineSummary(block.ExtraInlines, true, false, contentWidth);
         ImGui::PopStyleColor();
     }
-
-    ImGui::EndTable();
+    ImGui::Unindent(quoteIndent);
+    ImGui::PopID();
 }
 
-void RenderInfoboxBlock(const HtmlBlock& block, int& blockIndexCounter)
+void RenderInfoboxBlock(const HtmlBlock& block, int& blockIndexCounter, float wrapWidth)
 {
-    const float cardWidth = std::min(380.0f, ImGui::GetContentRegionAvail().x);
+    if (wrapWidth <= 0.0f)
+    {
+        wrapWidth = GetInlineWrapWidth();
+    }
+
+    const float cardWidth = std::min(380.0f, wrapWidth);
     ImGuiTableFlags outerFlags = ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX;
     const std::string outerId = "##WikiInfoboxCard" + std::to_string(blockIndexCounter++);
 
@@ -5251,7 +5333,7 @@ void RenderInfoboxBlock(const HtmlBlock& block, int& blockIndexCounter)
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.82f, 0.57f, 1.0f));
             if (!block.Inlines.empty())
             {
-                RenderInlineSummary(block.Inlines, true);
+                RenderInlineSummary(block.Inlines, true, false, ImGui::GetContentRegionAvail().x);
             }
             ImGui::PopStyleColor();
 
@@ -5283,14 +5365,14 @@ void RenderInfoboxBlock(const HtmlBlock& block, int& blockIndexCounter)
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f, 0.83f, 0.94f, 1.0f));
                 if (!row.empty())
                 {
-                    RenderInlineSummary(row.front().Inlines, true);
+                    RenderInlineSummary(row.front().Inlines, true, false, ImGui::GetContentRegionAvail().x);
                 }
                 ImGui::PopStyleColor();
 
                 ImGui::TableSetColumnIndex(1);
                 if (row.size() > 1)
                 {
-                    RenderInlineSummary(row[1].Inlines, true);
+                    RenderInlineSummary(row[1].Inlines, true, false, ImGui::GetContentRegionAvail().x);
                 }
                 else
                 {
@@ -5334,14 +5416,14 @@ void RenderInfoboxBlock(const HtmlBlock& block, int& blockIndexCounter)
         }
         else
         {
-            RenderHtmlBlock(child, blockIndexCounter);
+            RenderHtmlBlock(child, blockIndexCounter, ImGui::GetContentRegionAvail().x);
         }
     }
 
     ImGui::EndTable();
 }
 
-void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter)
+void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter, float wrapWidth)
 {
     if (block.Type == HtmlBlockType::Heading)
     {
@@ -5357,7 +5439,7 @@ void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter)
     }
     else if (block.Type == HtmlBlockType::Paragraph)
     {
-        RenderInlineSummary(block.Inlines, true);
+        RenderInlineSummary(block.Inlines, true, false, wrapWidth);
         ImGui::Spacing();
     }
     else if (block.Type == HtmlBlockType::List)
@@ -5366,23 +5448,23 @@ void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter)
         {
             ImGui::Bullet();
             ImGui::SameLine();
-            RenderInlineSummary(item, true);
+            RenderInlineSummary(item, true, false, wrapWidth);
         }
         ImGui::Spacing();
     }
     else if (block.Type == HtmlBlockType::Table)
     {
-        RenderHtmlTableBlock(block, blockIndexCounter++);
+        RenderHtmlTableBlock(block, blockIndexCounter++, wrapWidth);
         ImGui::Spacing();
     }
     else if (block.Type == HtmlBlockType::Quote)
     {
-        RenderQuoteBlock(block, blockIndexCounter++);
+        RenderQuoteBlock(block, blockIndexCounter++, wrapWidth);
         ImGui::Spacing();
     }
     else if (block.Type == HtmlBlockType::Infobox)
     {
-        RenderInfoboxBlock(block, blockIndexCounter);
+        RenderInfoboxBlock(block, blockIndexCounter, wrapWidth);
         ImGui::Spacing();
     }
     else if (block.Type == HtmlBlockType::Rule)
@@ -5391,11 +5473,11 @@ void RenderHtmlBlock(const HtmlBlock& block, int& blockIndexCounter)
     }
 }
 
-void RenderFlatBlocks(const std::vector<HtmlBlock>& blocks, int& blockIndexCounter)
+void RenderFlatBlocks(const std::vector<HtmlBlock>& blocks, int& blockIndexCounter, float wrapWidth)
 {
     for (const auto& block : blocks)
     {
-        RenderHtmlBlock(block, blockIndexCounter);
+        RenderHtmlBlock(block, blockIndexCounter, wrapWidth);
     }
 }
 
@@ -6208,7 +6290,7 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     addonDef.Version.Major = 0;
     addonDef.Version.Minor = 1;
     addonDef.Version.Build = 0;
-    addonDef.Version.Revision = 1;
+    addonDef.Version.Revision = 11;
     addonDef.Author = "mestyq.3204";
     addonDef.Description = "Guild Wars 2 in-game wiki viewer.";
     addonDef.Load = AddonLoad;
